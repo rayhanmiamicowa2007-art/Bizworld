@@ -1,241 +1,323 @@
-"""Bizworld Malawi - seller marketplace.
-
-Run locally:
-  pip install -r requirements.txt
-  export BIZWORLD_SECRET_KEY='replace-with-a-long-random-secret'
-  export BIZWORLD_ADMIN_PASSWORD='replace-with-a-strong-admin-password'
-  python bizworld_final.py
-
-Render: use the included Procfile. Free Render web services sleep after inactivity;
-application code cannot disable that platform policy. A paid always-on instance avoids it.
-"""
-import os, sqlite3, uuid
+import os, re, json, uuid, sqlite3
 from pathlib import Path
+from datetime import timedelta, datetime
 from functools import wraps
-from datetime import datetime
-from flask import Flask, request, redirect, url_for, render_template_string, session, flash, send_from_directory
+from urllib.parse import quote
+from flask import Flask, request, redirect, url_for, render_template_string, session, flash, abort, send_from_directory, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
 
-BASE = Path(__file__).resolve().parent
-DATA = Path(os.environ.get('BIZWORLD_DATA_DIR', BASE / 'data'))
-UPLOADS = DATA / 'uploads'
-DATA.mkdir(parents=True, exist_ok=True)
-UPLOADS.mkdir(parents=True, exist_ok=True)
-DB = DATA / 'bizworld.sqlite3'
-app = Flask(__name__)
-app.secret_key = os.environ.get('BIZWORLD_SECRET_KEY') or 'dev-only-change-this-secret-before-deployment'
-app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE='Lax', SESSION_COOKIE_SECURE=os.environ.get('HTTPS_ONLY','').lower() in ('1','true','yes'), PERMANENT_SESSION_LIFETIME=__import__('datetime').timedelta(days=30), MAX_CONTENT_LENGTH=5*1024*1024)
-ADMIN_USER='admin'
-ADMIN_PASSWORD=os.environ.get('BIZWORLD_ADMIN_PASSWORD','')
-ADMIN_WHATSAPP=os.environ.get('BIZWORLD_ADMIN_WHATSAPP','')
-ALLOWED={'png','jpg','jpeg','webp','gif'}
+# BIZWORLD MALAWI - upgraded seller + stock management app
+# Render start command: gunicorn bizworld_final:app
+# Set BIZWORLD_SECRET_KEY, BIZWORLD_ADMIN_PASSWORD and BIZWORLD_DATA_DIR=/var/data.
+# Attach a persistent Render disk mounted at /var/data to preserve database and uploads.
+# Free hosting plans may sleep; code cannot override host sleep rules. Use always-on hosting
+# for guaranteed 24/7 operation. /health is an uptime-monitoring endpoint.
+
+ROOT=Path(os.environ.get("BIZWORLD_DATA_DIR",Path(__file__).resolve().parent))
+ROOT.mkdir(parents=True,exist_ok=True)
+UPLOAD=ROOT/"uploads"; UPLOAD.mkdir(exist_ok=True)
+DB=Path(os.environ.get("BIZWORLD_DB_PATH",str(ROOT/"bizworld.db")))
+app=Flask(__name__)
+app.secret_key=os.environ.get("BIZWORLD_SECRET_KEY") or "LOCAL-ONLY-"+uuid.uuid4().hex
+app.config.update(MAX_CONTENT_LENGTH=20*1024*1024,SESSION_COOKIE_HTTPONLY=True,
+ SESSION_COOKIE_SAMESITE="Lax",PERMANENT_SESSION_LIFETIME=timedelta(days=365))
+if os.environ.get("RENDER") or os.environ.get("HTTPS")=="1": app.config["SESSION_COOKIE_SECURE"]=True
+DISTRICTS=["Blantyre","Lilongwe","Mzuzu","Zomba","Mzimba","Kasungu","Mangochi","Karonga","Salima","Dedza","Other"]
+CATEGORIES=["Salon & Cosmetics","Electronics & Phones","Food","Fashion & Clothes","Phones & Accessories","Grocery & Shops","Services","Other"]
+IMAGES={"Salon & Cosmetics":"https://images.unsplash.com/photo-1560066984-138dadb4c035?w=800","Electronics & Phones":"https://images.unsplash.com/photo-1498049794561-7780e7231661?w=800","Food":"https://images.unsplash.com/photo-1504674900247-0877df9cc836?w=800","Fashion & Clothes":"https://images.unsplash.com/photo-1445205170230-053b83016050?w=800","Phones & Accessories":"https://images.unsplash.com/photo-1511707171634-5f897ff02aa9?w=800","Grocery & Shops":"https://images.unsplash.com/photo-1578916171728-46686eac8d58?w=800","Services":"https://images.unsplash.com/photo-1521791136064-7986c2920216?w=800","Other":"https://images.unsplash.com/photo-1441986300917-64674bd600d8?w=800"}
+IMG_EXT={"png","jpg","jpeg","webp"}; VID_EXT={"mp4","webm","mov"}
 
 def db():
-    con=sqlite3.connect(DB); con.row_factory=sqlite3.Row; return con
+ c=sqlite3.connect(DB,timeout=30); c.row_factory=sqlite3.Row
+ c.execute("PRAGMA foreign_keys=ON"); c.execute("PRAGMA journal_mode=WAL"); return c
 
 def init_db():
-    with db() as c:
-        c.execute('''CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL, created_at TEXT NOT NULL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS businesses(id INTEGER PRIMARY KEY, user_id INTEGER UNIQUE NOT NULL, name TEXT NOT NULL, description TEXT DEFAULT '', whatsapp TEXT DEFAULT '', location TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, business_id INTEGER NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', price TEXT DEFAULT '', image TEXT DEFAULT '', created_at TEXT NOT NULL, FOREIGN KEY(user_id) REFERENCES users(id), FOREIGN KEY(business_id) REFERENCES businesses(id))''')
-        c.execute('''CREATE TABLE IF NOT EXISTS clicks(id INTEGER PRIMARY KEY, post_id INTEGER, created_at TEXT NOT NULL)''')
-        c.execute('''CREATE TABLE IF NOT EXISTS promotions(id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, details TEXT, expiry TEXT, created_at TEXT NOT NULL)''')
+ c=db()
+ c.executescript("""
+ CREATE TABLE IF NOT EXISTS sellers(id INTEGER PRIMARY KEY,username TEXT UNIQUE COLLATE NOCASE,password_hash TEXT NOT NULL,phone TEXT NOT NULL);
+ CREATE TABLE IF NOT EXISTS businesses(id INTEGER PRIMARY KEY,seller_id INTEGER,name TEXT NOT NULL,category TEXT NOT NULL,district TEXT NOT NULL,town TEXT NOT NULL,phone TEXT NOT NULL,whatsapp TEXT NOT NULL,description TEXT NOT NULL,products TEXT DEFAULT '',price TEXT DEFAULT '',photos TEXT DEFAULT '[]',video TEXT DEFAULT '',views INTEGER DEFAULT 0,wa_clicks INTEGER DEFAULT 0,created_at TEXT DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(seller_id) REFERENCES sellers(id) ON DELETE SET NULL);
+ CREATE TABLE IF NOT EXISTS stock_items(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL,seller_id INTEGER NOT NULL,name TEXT NOT NULL,description TEXT DEFAULT '',price TEXT DEFAULT '',quantity INTEGER DEFAULT 0,photo TEXT DEFAULT '',created_at TEXT DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE,FOREIGN KEY(seller_id) REFERENCES sellers(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS orders(id INTEGER PRIMARY KEY,business_id INTEGER NOT NULL,seller_id INTEGER,buyer_name TEXT NOT NULL,buyer_phone TEXT NOT NULL,message TEXT DEFAULT '',status TEXT DEFAULT 'pending',created_at TEXT DEFAULT CURRENT_TIMESTAMP,FOREIGN KEY(business_id) REFERENCES businesses(id) ON DELETE CASCADE);
+ CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY,password_hash TEXT NOT NULL);
+ CREATE INDEX IF NOT EXISTS stock_business_idx ON stock_items(business_id);
+ """)
+ pw=os.environ.get("BIZWORLD_ADMIN_PASSWORD","")
+ if pw and len(pw)>=14 and not c.execute("SELECT 1 FROM admins WHERE id=1").fetchone():
+  c.execute("INSERT INTO admins VALUES(1,?)",(generate_password_hash(pw),))
+ c.commit(); c.close()
 init_db()
 
-def now(): return datetime.now().strftime('%Y-%m-%d %H:%M')
-def current_user():
-    if session.get('admin'): return {'id':-1,'username':'admin','admin':True}
-    if session.get('user_id'):
-        with db() as c: return c.execute('SELECT id,username FROM users WHERE id=?',(session['user_id'],)).fetchone()
-    return None
+def csrf():
+ if "csrf" not in session: session["csrf"]=uuid.uuid4().hex
+ return session["csrf"]
+def check_csrf():
+ if request.form.get("csrf")!=session.get("csrf"): abort(400,"Form expired. Refresh and try again.")
+def seller_only(fn):
+ @wraps(fn)
+ def w(*a,**k):
+  if not session.get("seller_id"): return redirect(url_for("login",next=request.path))
+  return fn(*a,**k)
+ return w
+def admin_only(fn):
+ @wraps(fn)
+ def w(*a,**k):
+  if not session.get("admin"): return redirect(url_for("admin_login"))
+  return fn(*a,**k)
+ return w
+def phone_clean(p):
+ d=re.sub(r"\D","",p or "")
+ return "265"+d[1:] if d.startswith("0") else d
+def upload(f,allowed):
+ if not f or not f.filename:return ""
+ ext=f.filename.rsplit(".",1)[-1].lower() if "." in f.filename else ""
+ if ext not in allowed:return ""
+ n=uuid.uuid4().hex+"_"+secure_filename(f.filename); f.save(UPLOAD/n); return n
+def remove_file(n):
+ if n and "/" not in n and "\\\\" not in n:
+  try:(UPLOAD/n).unlink(missing_ok=True)
+  except OSError:pass
+def photos(b):
+ try:p=json.loads(b["photos"] or "[]")
+ except Exception:p=[]
+ return [url_for("files",name=x) for x in p] or [IMAGES.get(b["category"],IMAGES["Other"])]
+def render(body,**kw):
+ kw.setdefault("csrf",csrf()); kw.setdefault("q",request.args.get("q",""))
+ return render_template_string(BASE+body,**kw)
 
-def login_required(f):
-    @wraps(f)
-    def inner(*a,**kw):
-        if not current_user(): flash('Please log in first.'); return redirect(url_for('login'))
-        return f(*a,**kw)
-    return inner
+CSS="""<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5f7;color:#17202a;font:16px Arial;line-height:1.5;padding-bottom:75px}a{color:inherit;text-decoration:none}
+header{background:#101820;color:white;padding:13px;position:sticky;top:0}.logo{font-size:26px;font-weight:900}.logo span{color:#ffb000}
+input,select,textarea{width:100%;padding:13px;border:1px solid #999;border-radius:9px;font-size:16px;margin:6px 0 13px}label{font-weight:bold}
+button,.btn{display:block;width:100%;padding:12px;background:#ffb000;color:#111;border:0;border-radius:9px;font-weight:bold;font-size:16px;text-align:center;margin-top:10px;cursor:pointer}
+.wa{background:#128c51;color:white}.panel{background:white;margin:12px;padding:16px;border:1px solid #ddd;border-radius:13px}.panel h2{margin:0 0 10px;font-size:24px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:10px}.card,.stock{background:white;border:1px solid #ddd;border-radius:11px;overflow:hidden}.photo{width:100%;height:150px;object-fit:cover}.pad{padding:10px}.title{font-size:18px;font-weight:800}.small{font-size:13px;color:#556}.price{font-size:18px;font-weight:bold}.green{color:#087a32;font-weight:bold}.flash{background:#fff3cd;padding:12px;margin:10px;border-radius:9px}
+nav{position:fixed;bottom:0;left:0;right:0;background:white;border-top:1px solid #bbb;display:flex;justify-content:space-around;padding:9px;z-index:5}nav a{text-align:center;font-size:13px;font-weight:bold}
+@media(min-width:800px){.grid{grid-template-columns:repeat(4,minmax(0,1fr))}.photo{height:210px}.panel{max-width:900px;margin:18px auto}}
+</style>"""
+BASE="""<!doctype html><html><head><meta name=viewport content="width=device-width,initial-scale=1"><meta name=theme-color content=#101820><link rel=manifest href=/manifest.json>"""+CSS+"""</head><body><header><a class=logo href="/">bizworld<span>.mw</span></a><form method=get action=/ style="display:flex;gap:5px"><input name=q value="{{q}}" placeholder="Search businesses and products" style="margin:8px 0"><button style="width:auto;margin:8px 0">Search</button></form></header>
+{% for m in get_flashed_messages() %}<div class=flash>{{m}}</div>{% endfor %}<nav><a href="/">🏠<br>Home</a><a href="/add">＋<br>Sell</a><a href="/seller/dashboard">👤<br>My Shop</a><a href="/seller/orders">📦<br>Orders</a></nav>"""
 
-def seller_required(f):
-    @wraps(f)
-    def inner(*a,**kw):
-        u=current_user()
-        if not u or u.get('admin') if isinstance(u,dict) else False: pass
-        if not u or session.get('admin'): flash('Please log in as a seller.'); return redirect(url_for('login'))
-        return f(*a,**kw)
-    return inner
+@app.route("/health")
+def health():
+ try:
+  c=db();c.execute("SELECT 1");c.close();return jsonify(status="ok",app="Bizworld Malawi")
+ except Exception:return jsonify(status="error"),500
+@app.route("/manifest.json")
+def manifest():return jsonify(name="Bizworld Malawi",short_name="Bizworld",start_url="/",display="standalone",theme_color="#101820")
+@app.route("/sw.js")
+def sw():return "self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>self.clients.claim());",200,{"Content-Type":"application/javascript"}
 
-def allowed_image(name): return '.' in name and name.rsplit('.',1)[1].lower() in ALLOWED
-
-def image_upload(field='image'):
-    f=request.files.get(field)
-    if not f or not f.filename: return ''
-    if not allowed_image(f.filename): return None
-    ext=f.filename.rsplit('.',1)[1].lower(); name=f'{uuid.uuid4().hex}.{ext}'
-    f.save(UPLOADS/name); return name
-
-STYLE='''<style>
-*{box-sizing:border-box}body{margin:0;background:#f4f6f9;color:#182230;font:16px/1.5 Arial,sans-serif}header{background:#102b46;color:#fff;padding:14px 18px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header a{color:white;text-decoration:none}.brand{font-size:21px;font-weight:800}.nav{display:flex;gap:12px;flex-wrap:wrap}.wrap{max-width:1100px;margin:22px auto;padding:0 14px}.card{background:white;border-radius:14px;padding:18px;margin:12px 0;box-shadow:0 3px 12px #0000000a}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px}.product img{width:100%;height:210px;object-fit:cover;border-radius:10px;background:#e8edf2}.btn,button{background:#1769aa;color:white;padding:10px 14px;border:0;border-radius:9px;display:inline-block;text-decoration:none;font-size:15px;cursor:pointer}.secondary{background:#52677b}.danger{background:#b72c38}input,textarea{width:100%;padding:11px;border:1px solid #ccd4dc;border-radius:9px;margin:5px 0 12px;font:inherit}label{font-weight:600}h1,h2,h3{line-height:1.25}h1{font-size:27px}h2{font-size:22px}.muted{color:#627080}.price{font-weight:bold;color:#12623a;font-size:18px}.row{display:flex;gap:10px;flex-wrap:wrap}.row>*{flex:1}.notice{padding:12px;background:#fff1c8;border-radius:10px}.post{white-space:pre-wrap}.small{font-size:14px}footer{text-align:center;color:#667;padding:20px}@media(max-width:480px){body{font-size:15px}.wrap{margin:12px auto}header{padding:12px}.brand{font-size:19px}}
-</style>'''
-BASE_HTML='''<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#102b46"><title>{{title}} - Bizworld Malawi</title>'''+STYLE+'''</head><body><header><a class="brand" href="{{url_for('home')}}">🌍 Bizworld Malawi</a><nav class="nav"><a href="{{url_for('home')}}">Home</a>{% if user %}<a href="{{url_for('dashboard')}}">Dashboard</a>{% endif %}{% if user %}<a href="{{url_for('logout')}}">Logout</a>{% else %}<a href="{{url_for('login')}}">Login</a><a href="{{url_for('register')}}">Register</a>{% endif %}<button id="installBtn" style="display:none">Install App</button></nav></header><main class="wrap">{% for m in get_flashed_messages() %}<div class="notice">{{m}}</div>{% endfor %}{{body|safe}}</main><footer>Bizworld Malawi · Buy and sell locally</footer><script>let installPrompt;const ib=document.getElementById('installBtn');window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();installPrompt=e;ib.style.display='inline-block'});ib?.addEventListener('click',async()=>{if(installPrompt){installPrompt.prompt();installPrompt=null;ib.style.display='none'}});if('serviceWorker' in navigator){navigator.serviceWorker.register('/sw.js').catch(()=>{})}</script></body></html>'''
-
-def page(title,body): return render_template_string(BASE_HTML,title=title,body=body,user=current_user())
-
-@app.route('/')
+@app.route("/")
 def home():
-    with db() as c:
-        posts=c.execute('SELECT p.*,b.name business_name,b.whatsapp,b.location,u.username FROM posts p JOIN businesses b ON b.id=p.business_id JOIN users u ON u.id=p.user_id ORDER BY p.id DESC').fetchall()
-        businesses=c.execute('SELECT b.*,u.username FROM businesses b JOIN users u ON u.id=b.user_id ORDER BY b.id DESC').fetchall()
-    html='<h1>Discover businesses and new stock</h1><p class="muted">Shop from local sellers in Malawi. New posts appear first.</p><h2>Latest products</h2><div class="grid">'
-    for p in posts:
-        pic=f'<img src="/uploads/{p["image"]}" alt="product">' if p['image'] else '<div style="height:210px;background:#edf1f5;border-radius:10px;display:grid;place-items:center">No image</div>'
-        wa=''.join(ch for ch in (p['whatsapp'] or '') if ch.isdigit() or ch=='+')
-        contact=f'https://wa.me/{wa.replace("+","")}?text='+__import__('urllib.parse').parse.quote('Hello, I am interested in '+p['title']) if wa else '#'
-        html+=f'''<article class="card product">{pic}<h3>{p['title']}</h3><p>{p['description'] or ''}</p><p class="price">{p['price'] or 'Price not listed'}</p><p class="small">Seller: <a href="/business/{p['business_id']}">{p['business_name']}</a></p><p class="muted small">{p['location'] or ''} · {p['created_at']}</p><a class="btn" href="{contact}" target="_blank" rel="noopener">WhatsApp Seller</a></article>'''
-    html+='</div><h2>Businesses</h2><div class="grid">'
-    for b in businesses: html+=f'<div class="card"><h3><a href="/business/{b["id"]}">{b["name"]}</a></h3><p>{b["description"] or ""}</p><p class="muted">{b["location"] or ""}</p></div>'
-    html+='</div>'
-    if not posts: html+='<div class="card">No products yet. Register and add the first product.</div>'
-    return page('Home',html)
+ q=request.args.get("q","").strip(); c=db()
+ if q: rows=c.execute("SELECT * FROM businesses WHERE name LIKE ? OR description LIKE ? OR products LIKE ? OR town LIKE ? ORDER BY id DESC",(f"%{q}%",)*4).fetchall()
+ else: rows=c.execute("SELECT * FROM businesses ORDER BY id DESC").fetchall()
+ c.close(); data=[]
+ for b in rows:
+  d=dict(b);d["pic"]=photos(b)[0];data.append(d)
+ body="""<div class=panel style="background:#101820;color:white;text-align:center"><h1>Shop Malawi 🇲🇼</h1><p>Discover local businesses and their latest stock.</p><a class=btn href=/add>List your business</a></div><div class=grid>
+ {% for b in businesses %}<div class=card><a href="/business/{{b.id}}"><img class=photo src="{{b.pic}}"><div class=pad><div class=small>{{b.category}} • {{b.town}}, {{b.district}}</div><div class=title>{{b.name}}</div><p>{{b.description[:90]}}</p><div class=price>{{b.price or 'Contact seller'}}</div></div></a><div class=pad><a class=btn href="/business/{{b.id}}">View shop & stock</a><a class="btn wa" href="/wa/{{b.id}}">WhatsApp</a></div></div>{% endfor %}</div>{% if not businesses %}<div class=panel>No businesses yet. Be the first to list yours.</div>{% endif %}"""
+ return render(body,businesses=data,q=q)
 
-@app.route('/register',methods=['GET','POST'])
+@app.route("/business/<int:bid>")
+def business(bid):
+ c=db();c.execute("UPDATE businesses SET views=views+1 WHERE id=?",(bid,));b=c.execute("SELECT * FROM businesses WHERE id=?",(bid,)).fetchone()
+ if not b:c.close();abort(404)
+ items=c.execute("SELECT * FROM stock_items WHERE business_id=? ORDER BY id DESC",(bid,)).fetchall();c.close()
+ body="""<div class=panel><h2>{{b.name}}</h2><p class=small>{{b.category}} • {{b.town}}, {{b.district}} • 👁 {{b.views}} views</p>{% for p in pics %}<img src="{{p}}" style="width:100%;max-height:400px;object-fit:contain">{% endfor %}
+ {% if b.video %}<video controls src="/uploads/{{b.video}}" style="width:100%"></video>{% endif %}<h2>{{b.price or 'Contact seller'}}</h2><p>{{b.description}}</p><p>{{b.products}}</p><a class=btn href="/order/{{b.id}}">Place order</a><a class="btn wa" href="/wa/{{b.id}}">Contact seller</a></div>
+ <div class=panel><h2>🛍️ Available stock</h2>{% for x in items %}<div class="stock" style="padding:12px;margin:10px 0">{% if x.photo %}<img src="/uploads/{{x.photo}}" style="width:100%;max-height:180px;object-fit:contain">{% endif %}<b>{{x.name}}</b><p>{{x.description}}</p><div class=price>{{x.price or 'Contact for price'}}</div><div class=green>{% if x.quantity>0 %}In stock: {{x.quantity}}{% else %}Out of stock{% endif %}</div></div>{% else %}<p>No individual stock has been added yet.</p>{% endfor %}</div>"""
+ return render(body,b=dict(b),pics=photos(b),items=items)
+
+@app.route("/wa/<int:bid>")
+def wa(bid):
+ c=db();b=c.execute("SELECT * FROM businesses WHERE id=?",(bid,)).fetchone()
+ if not b:c.close();abort(404)
+ c.execute("UPDATE businesses SET wa_clicks=wa_clicks+1 WHERE id=?",(bid,));c.commit();c.close()
+ return redirect("https://wa.me/"+b["whatsapp"]+"?text="+quote("Hello, I found your business on Bizworld."))
+
+@app.route("/add",methods=["GET","POST"])
+def add():
+ if request.method=="POST":
+  check_csrf();f=request.form
+  if any(not f.get(k,"").strip() for k in ["name","town","phone","description"]) or f.get("category") not in CATEGORIES or f.get("district") not in DISTRICTS:flash("Please complete all required fields.")
+  else:
+   pics=[upload(x,IMG_EXT) for x in request.files.getlist("photos")[:5]];pics=[x for x in pics if x]
+   video=upload(request.files.get("video"),VID_EXT);p=f["phone"].strip();c=db()
+   c.execute("""INSERT INTO businesses(seller_id,name,category,district,town,phone,whatsapp,description,products,price,photos,video) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+   (session.get("seller_id"),f["name"].strip(),f["category"],f["district"],f["town"].strip(),p,phone_clean(p),f["description"].strip(),f.get("products",""),f.get("price",""),json.dumps(pics),video))
+   c.commit();c.close();flash("Business listing published.")
+   return redirect("/seller/dashboard" if session.get("seller_id") else "/seller/login")
+ body="""<div class=panel><h2>List your business</h2><form method=post enctype=multipart/form-data><input type=hidden name=csrf value="{{csrf}}">
+ <label>Business name</label><input name=name required><label>Category</label><select name=category>{% for x in cats %}<option>{{x}}</option>{% endfor %}</select>
+ <label>District</label><select name=district>{% for x in districts %}<option>{{x}}</option>{% endfor %}</select><label>Town</label><input name=town required>
+ <label>Phone / WhatsApp</label><input name=phone required><label>Price</label><input name=price><label>Description</label><textarea name=description required></textarea>
+ <label>Products/services summary</label><input name=products><label>Photos (up to 5)</label><input type=file name=photos multiple accept=".png,.jpg,.jpeg,.webp">
+ <label>Video (optional)</label><input type=file name=video accept=".mp4,.webm,.mov"><button>Publish business</button></form></div>"""
+ return render(body,cats=CATEGORIES,districts=DISTRICTS)
+
+@app.route("/seller/register",methods=["GET","POST"])
 def register():
-    if request.method=='POST':
-        username=request.form.get('username','').strip(); password=request.form.get('password',''); name=request.form.get('business','').strip(); wa=request.form.get('whatsapp','').strip(); loc=request.form.get('location','').strip(); desc=request.form.get('description','').strip()
-        if len(username)<3 or len(password)<8 or not name: flash('Username must be 3+ characters, password 8+ characters, and business name required.')
-        else:
-            try:
-                with db() as c:
-                    cur=c.execute('INSERT INTO users(username,password_hash,created_at) VALUES(?,?,?)',(username,generate_password_hash(password),now())); uid=cur.lastrowid
-                    c.execute('INSERT INTO businesses(user_id,name,description,whatsapp,location,created_at) VALUES(?,?,?,?,?,?)',(uid,name,desc,wa,loc,now()))
-                session.clear();session['user_id']=uid;session.permanent=True;flash('Account created. Welcome!');return redirect(url_for('dashboard'))
-            except sqlite3.IntegrityError: flash('That username is already taken.')
-    body='''<div class="card"><h1>Create seller account</h1><form method="post"><label>Username</label><input name="username" required minlength="3"><label>Password (at least 8 characters)</label><input type="password" name="password" required minlength="8"><label>Business name</label><input name="business" required><label>WhatsApp number (with country code, e.g. 265...)</label><input name="whatsapp"><label>Location</label><input name="location"><label>Business description</label><textarea name="description"></textarea><button>Create Account</button></form></div>'''
-    return page('Register',body)
+ if request.method=="POST":
+  check_csrf();u=request.form.get("username","").strip();p=request.form.get("password","");ph=request.form.get("phone","").strip()
+  if len(u)<3 or len(p)<10 or len(re.sub(r"\D","",ph))<9:flash("Username 3+ characters, password 10+ characters and valid phone are required.")
+  else:
+   c=db()
+   try:c.execute("INSERT INTO sellers(username,password_hash,phone) VALUES(?,?,?)",(u,generate_password_hash(p),ph));c.commit();flash("Account created. Sign in.");return redirect(url_for("login"))
+   except sqlite3.IntegrityError:flash("Username already exists.")
+   finally:c.close()
+ return render("""<div class=panel><h2>Seller registration</h2><form method=post><input type=hidden name=csrf value="{{csrf}}"><label>Username</label><input name=username required><label>Phone</label><input name=phone required><label>Password (10+ characters)</label><input type=password name=password minlength=10 required><button>Create account</button></form><a href=/seller/login>Sign in</a></div>""")
 
-@app.route('/login',methods=['GET','POST'])
+@app.route("/seller/login",methods=["GET","POST"])
 def login():
-    if request.method=='POST':
-        username=request.form.get('username','').strip();password=request.form.get('password','')
-        if username==ADMIN_USER and ADMIN_PASSWORD and check_password_hash(generate_password_hash(ADMIN_PASSWORD),password):
-            session.clear();session['admin']=True;session.permanent=True;return redirect(url_for('admin'))
-        with db() as c: u=c.execute('SELECT * FROM users WHERE username=?',(username,)).fetchone()
-        if u and check_password_hash(u['password_hash'],password): session.clear();session['user_id']=u['id'];session.permanent=True;return redirect(url_for('dashboard'))
-        flash('Incorrect username or password.')
-    body='''<div class="card"><h1>Login</h1><form method="post"><label>Username</label><input name="username" required><label>Password</label><input type="password" name="password" required><button>Login</button></form><p class="muted">Your session can remain active for up to 30 days.</p></div>'''
-    return page('Login',body)
+ if request.method=="POST":
+  check_csrf();c=db();s=c.execute("SELECT * FROM sellers WHERE username=?",(request.form.get("username","").strip(),)).fetchone();c.close()
+  if s and check_password_hash(s["password_hash"],request.form.get("password","")):
+   session.clear();session.permanent=True;session["seller_id"]=s["id"];session["seller_name"]=s["username"];session["csrf"]=uuid.uuid4().hex
+   return redirect(url_for("dashboard"))
+  flash("Incorrect username or password.")
+ return render("""<div class=panel><h2>Seller login</h2><form method=post><input type=hidden name=csrf value="{{csrf}}"><label>Username</label><input name=username required><label>Password</label><input type=password name=password required><button>Sign in</button></form><a href=/seller/register>Create seller account</a></div>""")
 
-@app.route('/logout')
-def logout(): session.clear();flash('You have logged out.');return redirect(url_for('home'))
-
-@app.route('/dashboard')
-@login_required
+@app.route("/seller/dashboard")
+@seller_only
 def dashboard():
-    u=current_user()
-    if session.get('admin'): return redirect(url_for('admin'))
-    with db() as c:
-        b=c.execute('SELECT * FROM businesses WHERE user_id=?',(u['id'],)).fetchone(); posts=c.execute('SELECT * FROM posts WHERE user_id=? ORDER BY id DESC',(u['id'],)).fetchall()
-    html=f'''<h1>Seller Dashboard</h1><div class="card"><h2>{b['name']}</h2><p>{b['description'] or ''}</p><p>{b['location'] or ''}</p><a class="btn" href="/business/{b['id']}">View my public page</a></div><div class="row"><a class="btn" href="/business-edit">Edit Business</a><a class="btn" href="/add-post">Post Product / New Stock</a></div><h2>My posts</h2><div class="grid">'''
-    for p in posts:
-        pic=f'<img src="/uploads/{p["image"]}" alt="">' if p['image'] else ''
-        html+=f'<div class="card product">{pic}<h3>{p["title"]}</h3><p>{p["description"]}</p><p class="price">{p["price"]}</p><a class="btn danger" href="/delete-post/{p["id"]}" onclick="return confirm(\'Delete this post?\')">Delete post</a></div>'
-    html+='</div>'
-    return page('Dashboard',html)
+ c=db();bs=c.execute("SELECT * FROM businesses WHERE seller_id=? ORDER BY id DESC",(session["seller_id"],)).fetchall()
+ count=c.execute("SELECT COUNT(*) n FROM stock_items WHERE seller_id=?",(session["seller_id"],)).fetchone()["n"]
+ orders=c.execute("SELECT COUNT(*) n FROM orders WHERE seller_id=? AND status='pending'",(session["seller_id"],)).fetchone()["n"];c.close()
+ body="""<div class=panel><h2>My seller dashboard</h2><p>Welcome {{name}}. You have {{bs|length}} business pages, {{count}} stock items and {{orders}} pending orders.</p><a class=btn href=/add>Add another business</a><a class=btn href=/seller/orders>View orders</a><a class=btn href=/seller/logout>Logout</a></div><div class=grid>
+ {% for b in bs %}<div class=card><img class=photo src="{{pics(b)[0]}}"><div class=pad><div class=title>{{b.name}}</div><a class=btn href="/business/{{b.id}}">View public page</a><a class=btn href="/seller/stock/{{b.id}}">📦 Add / Manage New Stock</a><a class=btn href="/seller/edit/{{b.id}}">Edit business details</a></div></div>{% endfor %}</div>{% if not bs %}<div class=panel>You have no business pages. Add one to get started.</div>{% endif %}"""
+ return render(body,bs=bs,count=count,orders=orders,name=session.get("seller_name"),pics=photos)
 
-@app.route('/business-edit',methods=['GET','POST'])
-@seller_required
-def business_edit():
-    u=current_user()
-    with db() as c: b=c.execute('SELECT * FROM businesses WHERE user_id=?',(u['id'],)).fetchone()
-    if request.method=='POST':
-        with db() as c: c.execute('UPDATE businesses SET name=?,description=?,whatsapp=?,location=? WHERE user_id=?',(request.form.get('name','').strip(),request.form.get('description','').strip(),request.form.get('whatsapp','').strip(),request.form.get('location','').strip(),u['id']))
-        flash('Business details updated.');return redirect(url_for('dashboard'))
-    body=f'''<div class="card"><h1>Edit my business</h1><form method="post"><label>Business name</label><input name="name" value="{b['name']}" required><label>Description</label><textarea name="description">{b['description'] or ''}</textarea><label>WhatsApp</label><input name="whatsapp" value="{b['whatsapp'] or ''}"><label>Location</label><input name="location" value="{b['location'] or ''}"><button>Save</button></form></div>'''
-    return page('Edit Business',body)
+@app.route("/seller/stock/<int:bid>",methods=["GET","POST"])
+@seller_only
+def stock_manage(bid):
+ c=db();b=c.execute("SELECT * FROM businesses WHERE id=? AND seller_id=?",(bid,session["seller_id"])).fetchone()
+ if not b:c.close();abort(404)
+ if request.method=="POST":
+  check_csrf();name=request.form.get("name","").strip()
+  try:qty=max(0,int(request.form.get("quantity","0")))
+  except ValueError:qty=0
+  if len(name)<2:flash("Enter the product name.")
+  else:
+   photo=upload(request.files.get("photo"),IMG_EXT)
+   c.execute("INSERT INTO stock_items(business_id,seller_id,name,description,price,quantity,photo) VALUES(?,?,?,?,?,?,?)",
+   (bid,session["seller_id"],name,request.form.get("description","").strip(),request.form.get("price","").strip(),qty,photo))
+   c.commit();flash("New stock added! It is now shown on your public business page.")
+   c.close();return redirect(url_for("stock_manage",bid=bid))
+ items=c.execute("SELECT * FROM stock_items WHERE business_id=? AND seller_id=? ORDER BY id DESC",(bid,session["seller_id"])).fetchall();c.close()
+ body="""<div class=panel><h2>📦 Add new stock to {{b.name}}</h2><p>Products added here automatically appear on your existing public business page. You can return and add more stock whenever you receive new items.</p>
+ <form method=post enctype=multipart/form-data><input type=hidden name=csrf value="{{csrf}}"><label>Product name</label><input name=name required placeholder="e.g. Agham Perfume">
+ <label>Description</label><textarea name=description placeholder="Product details"></textarea><label>Price (MK)</label><input name=price placeholder="10000">
+ <label>Quantity available</label><input type=number name=quantity min=0 value=1 required><label>Product photo</label><input type=file name=photo accept=".png,.jpg,.jpeg,.webp"><button>＋ Add New Stock</button></form>
+ <a class=btn href="/business/{{b.id}}">View my public business page</a><a class=btn href=/seller/dashboard>Back to dashboard</a></div>
+ <div class=panel><h2>Current stock ({{items|length}})</h2>{% for x in items %}<div class=stock style="padding:12px;margin:10px 0">{% if x.photo %}<img src="/uploads/{{x.photo}}" style="width:100%;max-height:160px;object-fit:contain">{% endif %}<b>{{x.name}}</b><p>{{x.description}}</p><div class=price>{{x.price}}</div><p>Quantity: {{x.quantity}}</p><form method=post action="/seller/stock/delete/{{x.id}}"><input type=hidden name=csrf value="{{csrf}}"><button>Delete stock item</button></form></div>{% else %}<p>No stock yet. Add your first item above.</p>{% endfor %}</div>"""
+ return render(body,b=dict(b),items=items)
 
-@app.route('/add-post',methods=['GET','POST'])
-@seller_required
-def add_post():
-    u=current_user()
-    with db() as c: b=c.execute('SELECT * FROM businesses WHERE user_id=?',(u['id'],)).fetchone()
-    if request.method=='POST':
-        title=request.form.get('title','').strip();desc=request.form.get('description','').strip();price=request.form.get('price','').strip();img=image_upload()
-        if img is None: flash('Image must be JPG, PNG, WEBP or GIF.');return redirect(url_for('add_post'))
-        if not title: flash('Please enter a product title.');return redirect(url_for('add_post'))
-        with db() as c: c.execute('INSERT INTO posts(user_id,business_id,title,description,price,image,created_at) VALUES(?,?,?,?,?,?,?)',(u['id'],b['id'],title,desc,price,img,now()))
-        flash('Product/new-stock post published! It is now on the homepage.');return redirect(url_for('dashboard'))
-    body='''<div class="card"><h1>Post product / new stock</h1><form method="post" enctype="multipart/form-data"><label>Product or new-stock title</label><input name="title" required><label>Description</label><textarea name="description" placeholder="Details, sizes, colours, stock availability..."></textarea><label>Price (MWK or other)</label><input name="price"><label>Product photo (optional, max 5MB)</label><input type="file" name="image" accept="image/*"><button>Publish Post</button></form></div>'''
-    return page('Add Stock',body)
+@app.route("/seller/stock/delete/<int:item_id>",methods=["POST"])
+@seller_only
+def stock_delete(item_id):
+ check_csrf();c=db();x=c.execute("SELECT * FROM stock_items WHERE id=? AND seller_id=?",(item_id,session["seller_id"])).fetchone()
+ if x:remove_file(x["photo"]);c.execute("DELETE FROM stock_items WHERE id=?",(item_id,));c.commit();flash("Stock item deleted.")
+ c.close();return redirect(request.referrer or url_for("dashboard"))
 
-@app.route('/delete-post/<int:pid>')
-@seller_required
-def delete_post(pid):
-    u=current_user()
-    with db() as c:
-        p=c.execute('SELECT * FROM posts WHERE id=? AND user_id=?',(pid,u['id'])).fetchone()
-        if p:
-            c.execute('DELETE FROM posts WHERE id=?',(pid,))
-            if p['image']:
-                try:(UPLOADS/p['image']).unlink()
-                except OSError: pass
-            flash('Post deleted.')
-        else: flash('Post not found or you do not own it.')
-    return redirect(url_for('dashboard'))
+@app.route("/seller/edit/<int:bid>",methods=["GET","POST"])
+@seller_only
+def business_edit(bid):
+ c=db();b=c.execute("SELECT * FROM businesses WHERE id=? AND seller_id=?",(bid,session["seller_id"])).fetchone()
+ if not b:c.close();abort(404)
+ if request.method=="POST":
+  check_csrf();f=request.form;p=f["phone"].strip()
+  new=[upload(x,IMG_EXT) for x in request.files.getlist("photos")[:5]];new=[x for x in new if x]
+  v=upload(request.files.get("video"),VID_EXT)
+  if new:
+   try:
+    for old in json.loads(b["photos"] or "[]"):remove_file(old)
+   except Exception:pass
+  if v:remove_file(b["video"])
+  c.execute("""UPDATE businesses SET name=?,category=?,district=?,town=?,phone=?,whatsapp=?,description=?,products=?,price=?,
+  photos=CASE WHEN ?!='[]' THEN ? ELSE photos END,video=CASE WHEN ?!='' THEN ? ELSE video END
+  WHERE id=? AND seller_id=?""",(f["name"],f["category"],f["district"],f["town"],p,phone_clean(p),f["description"],f.get("products",""),f.get("price",""),json.dumps(new),json.dumps(new),v,v,bid,session["seller_id"]))
+  c.commit();c.close();flash("Business details updated.");return redirect(url_for("dashboard"))
+ c.close()
+ body="""<div class=panel><h2>Edit business page</h2><form method=post enctype=multipart/form-data><input type=hidden name=csrf value="{{csrf}}">
+ <label>Business name</label><input name=name value="{{b.name}}" required><label>Category</label><select name=category>{% for x in cats %}<option {% if x==b.category %}selected{% endif %}>{{x}}</option>{% endfor %}</select>
+ <label>District</label><select name=district>{% for x in districts %}<option {% if x==b.district %}selected{% endif %}>{{x}}</option>{% endfor %}</select>
+ <label>Town</label><input name=town value="{{b.town}}" required><label>Phone</label><input name=phone value="{{b.phone}}" required><label>Price</label><input name=price value="{{b.price}}">
+ <label>Description</label><textarea name=description required>{{b.description}}</textarea><label>Products summary</label><input name=products value="{{b.products}}">
+ <label>Replace photos (optional)</label><input type=file name=photos multiple><label>Replace video (optional)</label><input type=file name=video><button>Save changes</button></form><a class=btn href="/seller/stock/{{b.id}}">Add / manage stock</a></div>"""
+ return render(body,b=dict(b),cats=CATEGORIES,districts=DISTRICTS)
 
-@app.route('/business/<int:bid>')
-def business_page(bid):
-    with db() as c:
-        b=c.execute('SELECT b.*,u.username FROM businesses b JOIN users u ON u.id=b.user_id WHERE b.id=?',(bid,)).fetchone();posts=c.execute('SELECT * FROM posts WHERE business_id=? ORDER BY id DESC',(bid,)).fetchall()
-    if not b:return page('Not found','<div class="card">Business not found.</div>'),404
-    wa=''.join(ch for ch in (b['whatsapp'] or '') if ch.isdigit())
-    contact=f'https://wa.me/{wa}' if wa else '#'
-    html=f'<div class="card"><h1>{b["name"]}</h1><p>{b["description"] or ""}</p><p>{b["location"] or ""}</p><a class="btn" target="_blank" rel="noopener" href="{contact}">Contact Business on WhatsApp</a></div><h2>Products and new stock</h2><div class="grid">'
-    for p in posts:
-        pic=f'<img src="/uploads/{p["image"]}" alt="">' if p['image'] else ''
-        html+=f'<div class="card product">{pic}<h3>{p["title"]}</h3><p>{p["description"] or ""}</p><p class="price">{p["price"] or "Price not listed"}</p><p class="muted small">{p["created_at"]}</p></div>'
-    html+='</div>'
-    return page(b['name'],html)
+@app.route("/order/<int:bid>",methods=["GET","POST"])
+def order(bid):
+ c=db();b=c.execute("SELECT * FROM businesses WHERE id=?",(bid,)).fetchone();c.close()
+ if not b:abort(404)
+ if request.method=="POST":
+  check_csrf();n=request.form.get("name","").strip();p=request.form.get("phone","").strip()
+  if len(n)<2 or len(re.sub(r"\D","",p))<9:flash("Enter your name and valid phone number.")
+  else:
+   c=db();c.execute("INSERT INTO orders(business_id,seller_id,buyer_name,buyer_phone,message) VALUES(?,?,?,?,?)",(bid,b["seller_id"],n,p,request.form.get("message","")));c.commit();c.close();flash("Order sent to seller.");return redirect(url_for("business",bid=bid))
+ return render("""<div class=panel><h2>Order from {{b.name}}</h2><form method=post><input type=hidden name=csrf value="{{csrf}}"><label>Your name</label><input name=name required><label>Phone / WhatsApp</label><input name=phone required><label>Order details</label><textarea name=message></textarea><button>Send order</button></form></div>""",b=dict(b))
 
-@app.route('/admin')
-@login_required
-def admin():
-    if not session.get('admin'):return redirect(url_for('dashboard'))
-    with db() as c: bs=c.execute('SELECT b.*,u.username FROM businesses b JOIN users u ON u.id=b.user_id ORDER BY b.id DESC').fetchall();ps=c.execute('SELECT p.*,b.name business_name FROM posts p JOIN businesses b ON b.id=p.business_id ORDER BY p.id DESC').fetchall();clicks=c.execute('SELECT COUNT(*) n FROM clicks').fetchone()['n']
-    html=f'<h1>Admin dashboard</h1><div class="card"><p>Businesses: {len(bs)} · WhatsApp click tracking: {clicks}</p></div><h2>Businesses</h2>'
-    for b in bs: html+=f'<div class="card"><h3>{b["name"]} ({b["username"]})</h3><p>{b["description"] or ""}</p><a class="btn danger" href="/admin-delete-business/{b["id"]}" onclick="return confirm(\'Delete this business and its posts?\')">Delete Business</a></div>'
-    html+='<h2>All product posts</h2>'
-    for p in ps: html+=f'<div class="card"><strong>{p["title"]}</strong> · {p["business_name"]} <a class="btn danger" href="/admin-delete-post/{p["id"]}">Delete</a></div>'
-    return page('Admin',html)
+@app.route("/seller/orders")
+@seller_only
+def seller_orders():
+ c=db();rows=c.execute("SELECT o.*,b.name shop FROM orders o JOIN businesses b ON b.id=o.business_id WHERE o.seller_id=? ORDER BY o.id DESC",(session["seller_id"],)).fetchall();c.close()
+ body="""<div class=panel><h2>My orders</h2><a class=btn href=/seller/dashboard>Dashboard</a></div>{% for o in rows %}<div class=panel><b>{{o.shop}} — Order #{{o.id}}</b><p>{{o.buyer_name}} • {{o.buyer_phone}}</p><p>{{o.message}}</p><p>Status: {{o.status}}</p><a class="btn wa" href="https://wa.me/{{phone(o.buyer_phone)}}">Reply on WhatsApp</a></div>{% else %}<div class=panel>No orders yet.</div>{% endfor %}"""
+ return render(body,rows=rows,phone=phone_clean)
 
-@app.route('/admin-delete-post/<int:pid>')
-@login_required
-def admin_delete_post(pid):
-    if not session.get('admin'):return redirect(url_for('dashboard'))
-    with db() as c:
-        p=c.execute('SELECT * FROM posts WHERE id=?',(pid,)).fetchone()
-        if p:c.execute('DELETE FROM posts WHERE id=?',(pid,));flash('Post removed.')
-    return redirect(url_for('admin'))
+@app.route("/seller/logout")
+def logout():session.clear();return redirect("/")
 
-@app.route('/admin-delete-business/<int:bid>')
-@login_required
-def admin_delete_business(bid):
-    if not session.get('admin'):return redirect(url_for('dashboard'))
-    with db() as c:
-        b=c.execute('SELECT * FROM businesses WHERE id=?',(bid,)).fetchone()
-        if b:
-            c.execute('DELETE FROM posts WHERE business_id=?',(bid,));c.execute('DELETE FROM businesses WHERE id=?',(bid,));c.execute('DELETE FROM users WHERE id=?',(b['user_id'],));flash('Business and its posts removed.')
-    return redirect(url_for('admin'))
+@app.route("/admin/setup",methods=["GET","POST"])
+def admin_setup():
+ c=db();exists=c.execute("SELECT 1 FROM admins WHERE id=1").fetchone();c.close()
+ if exists:return "Admin already configured.",403
+ if request.method=="POST":
+  check_csrf();p=request.form.get("password","")
+  if len(p)<14:flash("Use at least 14 characters.")
+  else:
+   c=db();c.execute("INSERT INTO admins VALUES(1,?)",(generate_password_hash(p),));c.commit();c.close();return redirect(url_for("admin_login"))
+ return render("""<div class=panel><h2>One-time admin setup</h2><form method=post><input type=hidden name=csrf value="{{csrf}}"><label>Create admin password (14+ characters)</label><input type=password name=password minlength=14 required><button>Set admin password</button></form></div>""")
 
-@app.route('/uploads/<path:filename>')
-def uploaded(filename):return send_from_directory(UPLOADS,filename)
+@app.route("/admin/login",methods=["GET","POST"])
+def admin_login():
+ if request.method=="POST":
+  check_csrf();c=db();a=c.execute("SELECT * FROM admins WHERE id=1").fetchone();c.close()
+  if a and check_password_hash(a["password_hash"],request.form.get("password","")):
+   session.clear();session.permanent=True;session["admin"]=True;session["csrf"]=uuid.uuid4().hex;return redirect("/admin")
+  flash("Incorrect password. First-time setup: visit /admin/setup.")
+ return render("""<div class=panel><h2>Admin login</h2><form method=post><input type=hidden name=csrf value="{{csrf}}"><label>Password</label><input type=password name=password required><button>Sign in</button></form></div>""")
 
-@app.route('/sw.js')
-def sw():
-    return '''self.addEventListener('install',e=>self.skipWaiting());self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));self.addEventListener('fetch',e=>{});''',200,{'Content-Type':'application/javascript'}
+@app.route("/admin")
+@admin_only
+def admin_home():
+ c=db();bs=c.execute("SELECT * FROM businesses ORDER BY id DESC").fetchall();s=c.execute("SELECT COUNT(*) n FROM sellers").fetchone()["n"];o=c.execute("SELECT COUNT(*) n FROM orders").fetchone()["n"];c.close()
+ body="""<div class=panel><h2>Admin panel</h2><p>{{bs|length}} businesses • {{s}} sellers • {{o}} orders</p><a class=btn href=/admin/logout>Logout</a></div>{% for b in bs %}<div class=panel><b>{{b.name}}</b> — {{b.district}}<form method=post action="/admin/delete/{{b.id}}"><input type=hidden name=csrf value="{{csrf}}"><button>Delete business</button></form></div>{% endfor %}"""
+ return render(body,bs=bs,s=s,o=o)
 
-@app.route('/health')
-def health():return {'status':'ok','app':'Bizworld Malawi'},200
+@app.route("/admin/delete/<int:bid>",methods=["POST"])
+@admin_only
+def admin_delete(bid):
+ check_csrf();c=db();items=c.execute("SELECT photo FROM stock_items WHERE business_id=?",(bid,)).fetchall()
+ for x in items:remove_file(x["photo"])
+ b=c.execute("SELECT * FROM businesses WHERE id=?",(bid,)).fetchone()
+ if b:
+  try:
+   for x in json.loads(b["photos"] or "[]"):remove_file(x)
+  except Exception:pass
+  remove_file(b["video"]);c.execute("DELETE FROM businesses WHERE id=?",(bid,));c.commit()
+ c.close();flash("Business deleted.");return redirect("/admin")
+@app.route("/admin/logout")
+def admin_logout():session.clear();return redirect("/")
+@app.route("/uploads/<name>")
+def files(name):
+ if "/" in name or "\\\\" in name or ".." in name:abort(404)
+ return send_from_directory(UPLOAD,name)
+@app.errorhandler(413)
+def too_large(e):return "Upload too large (20 MB maximum).",413
+@app.errorhandler(404)
+def missing(e):return render("<div class=panel><h2>Page not found</h2><a class=btn href=/>Home</a></div>"),404
 
-if __name__=='__main__':
-    app.run(host='0.0.0.0',port=int(os.environ.get('PORT',5000)),debug=False)
+if __name__=="__main__":
+ app.run(host="0.0.0.0",port=int(os.environ.get("PORT",5000)),debug=False)
